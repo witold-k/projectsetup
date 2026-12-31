@@ -200,6 +200,8 @@ DEPENDS:remove = "obsolete"
 DEPENDS:append:machine = "machine-only"
 DEPENDS += "${VARIABLE}"
 inherit simplemeson encapsulate
+SRC_URI = "git://example.org/widget.git;protocol=https"
+SRCREV = "0123456789abcdef0123456789abcdef01234567"
 python () {
     from bbdepend import BBDepend as BD
     BD.depends(d, "meson pcre2")
@@ -209,19 +211,23 @@ python () {
     );
     f.success(&["--system", "bitbake", "--recipe", "widget_2.1.bb"]);
     let recipe = f.get("conanfile.py");
-    for name in ["zlib", "libffi", "openssl", "libxml2", "meson", "pcre2"] {
+    for name in ["zlib", "libffi", "openssl", "libxml2", "pcre2"] {
         assert!(
-            recipe.contains(&format!("BitBake build dependency: {name}\n")),
+            recipe.contains(&format!("Unmapped dependency: {name} "))
+                || recipe.contains(&format!("self.requires(\"{name}/")),
             "{name} missing:\n{recipe}"
         );
     }
     for name in ["obsolete", "machine-only", "VARIABLE", "commented"] {
-        assert!(!recipe.contains(&format!("BitBake build dependency: {name}\n")));
+        assert!(!recipe.contains(&format!("Unmapped dependency: {name} ")));
     }
     assert!(recipe.contains("name = \"widget\""));
     assert!(recipe.contains("version = \"2.1\""));
-    assert!(recipe.contains("[\"bitbake\", \"widget\"]"));
-    assert!(f.get("pixi.toml").contains("'bitbake' 'widget'"));
+    assert!(recipe.contains("MesonToolchain(self)"));
+    assert!(recipe.contains("https://example.org/widget.git"));
+    assert!(recipe.contains("BitBake build tool provided by Pixi: meson"));
+    assert!(f.get("pixi.toml").contains("build = \"build-wrapper\""));
+    assert!(!recipe.contains("subprocess.run([\"bitbake\""));
 }
 
 #[test]
@@ -245,16 +251,21 @@ fn bitbake_metadata_can_supply_native_conan_requirements() {
 }
 
 #[test]
-fn cide_root_delegates_to_existing_just_workflow() {
+fn cide_root_requires_one_recipe_and_never_uses_justfile() {
     let f = Fixture::new();
-    f.put("Justfile", "build:\n    echo build\n");
+    f.put("Justfile", "build:\n    exit 1\n");
+    f.put("modules/base.modules", r#"[{"dir":"glib","url":"https://example.org/glib.git","tool":"git","commit":"0123456789abcdef0123456789abcdef01234567","sm":false}]"#);
     f.put(
         "meta-layer/meta-cide/recipes-base/glib/glib.bb",
-        "inherit simplemeson\n",
+        "MODULE = \"base/glib\"\ninherit simplemeson\n",
     );
-    f.success(&[]);
-    assert!(f.get("conanfile.py").contains("[\"just\", \"build\"]"));
-    assert!(f.get("pixi.toml").contains("'just' 'build'"));
+    assert!(!f.run(&[]).status.success());
+    assert!(!f.0.join("conanfile.py").exists());
+    f.success(&["--bitbake-target", "glib"]);
+    let recipe = f.get("conanfile.py");
+    assert!(recipe.contains("MesonToolchain(self)"));
+    assert!(!recipe.contains("subprocess.run([\"just\""));
+    assert!(f.get("pixi.toml").contains("build = \"build-wrapper\""));
 }
 
 #[test]
@@ -416,21 +427,39 @@ fn conan_text_and_matching_bitbake_recipe_automatically_read() {
 }
 
 #[test]
-fn cide_recipe_path_detects_owning_root_and_target() {
+fn cide_recipe_path_detects_module_source_and_native_dependencies() {
     let f = Fixture::new();
-    f.put("Justfile", "target name:\n    echo {{name}}\n");
+    f.put("modules/base.modules", r#"[{"dir":"glib","url":"https://example.org/glib.git","tool":"git","commit":"0123456789abcdef0123456789abcdef01234567","sm":true}]"#);
+    let dir = "meta-layer/meta-cide/recipes-base/glib";
+    f.put(&format!("{dir}/glib.bb"), "MODULE = \"base/glib\"\ninherit simplemeson\npython () {\n    BD.depends(d, \"meson pcre2 zlib libffi\")\n}\npython do_patch() {\n    pass\n}\nMESON_OPTIONS = \"-Dcustom_option=true\"\n");
+    // Existing generated CIDE recipe for a dependency in another category.
     f.put(
-        "meta-layer/meta-cide/recipes-base/glib/glib.bb",
-        "inherit simplemeson\npython () {\n    BD.depends(d, \"meson pcre2 zlib libffi\")\n}\n",
+        "meta-layer/meta-cide/recipes-compress/zlib/zlib.bb",
+        "inherit simplecmake\n",
     );
-    f.success(&["meta-layer/meta-cide/recipes-base/glib/glib.bb"]);
-    let recipe = f.get("conanfile.py");
-    assert!(recipe.contains("[\"just\", \"target\", \"glib\"]"));
-    assert!(recipe.contains("BitBake build dependency: pcre2"));
-    assert!(
-        !f.0.join("meta-layer/meta-cide/recipes-base/glib/conanfile.py")
-            .exists()
+    f.put(
+        "meta-layer/meta-cide/recipes-compress/zlib/conanfile.py",
+        "class Dep:\n    name = 'zlib'\n    version = '1.3.2'\n",
     );
+    let output = f.success(&[
+        &format!("{dir}/glib.bb"),
+        "--require",
+        "pcre2/10.46",
+        "--require",
+        "libffi/3.5.2",
+    ]);
+    let recipe = f.get(&format!("{dir}/conanfile.py"));
+    assert!(recipe.contains("MesonToolchain(self)"));
+    assert!(recipe.contains("self.requires(\"pcre2/10.46\")"));
+    assert!(recipe.contains("self.requires(\"libffi/3.5.2\")"));
+    assert!(recipe.contains("self.requires(\"zlib/1.3.2\")"));
+    assert!(recipe.contains("BitBake build tool provided by Pixi: meson"));
+    assert!(recipe.contains("https://example.org/glib.git"));
+    assert!(recipe.contains("\"submodule\", \"update\", \"--init\", \"--recursive\""));
+    assert!(!recipe.contains("custom_option"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("custom BitBake do_* tasks"));
+    assert!(!f.0.join("conanfile.py").exists());
+    assert!(!f.0.join(dir).join("build-wrapper.toml").exists());
 }
 
 #[cfg(unix)]
@@ -563,4 +592,317 @@ fn cached_cmake_recipe_provides_legacy_package_alias() {
     assert!(recipe.contains(
         "deps.set_property(\"liballoc::alloc\", \"cmake_target_aliases\", [\"alloc-static\"])"
     ));
+}
+
+#[test]
+fn cide_nested_directory_generates_direct_conan_cmake_without_overwriting_root() {
+    let f = Fixture::new();
+    f.put("Justfile", "target name:\n    echo {{name}}\n");
+    f.put("conanfile.py", "# existing root setup\n");
+    f.put("pixi.toml", "# existing root manifest\n");
+    let dir = "meta-layer/meta-cide/recipes-compress/zlib";
+    f.put("modules/compress.modules", r#"[{"dir":"zlib","url":"https://github.com/madler/zlib.git","tool":"git","commit":"da607da739fa6047df13e66a2af6b8bec7c2a498","sm":false}]"#);
+    f.put(
+        &format!("{dir}/zlib.pc.json"),
+        r#"{"meta":{"Version":"1.3.1"},"build":{"Libs":"-L${libdir} -lz"}}"#,
+    );
+    f.put(&format!("{dir}/zlib.bb"), "SUMMARY = \"zlib\"\nLICENSE = \"CLOSED\"\nMODULE = \"compress/zlib\"\nSRCPV = \"1\"\ninherit simplecmake encapsulate\n");
+    // Another recipe in the same checkout must not turn a single-recipe build into world.
+    f.put(
+        "meta-layer/meta-cide/recipes-base/glib/glib.bb",
+        "DEPENDS = \"libffi\"\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_projectsetup"))
+        .current_dir(f.0.join(dir))
+        .arg(".")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recipe = f.get(&format!("{dir}/conanfile.py"));
+    assert!(recipe.contains("name = \"zlib\""));
+    assert!(recipe.contains("version = \"1.3.1\""));
+    assert!(recipe.contains("self.cpp_info.libs = [\"z\"]"));
+    assert!(recipe.contains("self.folders.source = \"build/projectsetup-source\""));
+    assert!(recipe.contains("CMakeToolchain(self, generator=\"Ninja\")"));
+    assert!(recipe.contains("revision = \"da607da739fa6047df13e66a2af6b8bec7c2a498\""));
+    assert!(recipe.contains("../../../../modules/compress/zlib"));
+    assert!(!recipe.contains("subprocess.run([\"just\""));
+    assert!(!recipe.contains("rundocker"));
+    assert!(!recipe.contains("Initialize the BitBake build environment first"));
+    assert!(!recipe.contains("Unmapped dependency: libffi"));
+    let manifest = f
+        .get(&format!("{dir}/pixi.toml"))
+        .parse::<toml::Table>()
+        .unwrap();
+    assert_eq!(manifest["tasks"]["build"].as_str(), Some("build-wrapper"));
+    assert_eq!(
+        manifest["tasks"]["install"].as_str(),
+        Some("build-wrapper --install")
+    );
+    assert!(manifest["dependencies"].get("cmake").is_some());
+    assert!(manifest["dependencies"].get("git").is_some());
+    assert_eq!(f.get("conanfile.py"), "# existing root setup\n");
+    assert_eq!(f.get("pixi.toml"), "# existing root manifest\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("native Cmake Conan/Pixi build"));
+    assert!(!stderr.contains("BitBake build directory is not initialized"));
+    f.success(&[dir, "--force"]);
+    assert_eq!(recipe, f.get(&format!("{dir}/conanfile.py")));
+}
+
+#[test]
+fn yocto_nested_recipe_directory_finds_enclosing_initialized_build() {
+    let f = Fixture::new();
+    f.put("build/conf/local.conf", "");
+    f.put("build/conf/bblayers.conf", "");
+    let dir = "meta-example/recipes/example";
+    f.put(
+        &format!("{dir}/example_1.2.bb"),
+        "PN = \"real-example\"\nDEPEND = \"zlib\"\nDEPENDS += \"libffi\"\n",
+    );
+    f.success(&[dir, "--name", "custom-package"]);
+    let recipe = f.get(&format!("{dir}/conanfile.py"));
+    assert!(recipe.contains("name = \"custom-package\""));
+    assert!(recipe.contains("os.path.join(self.source_folder, \"../../../build\")"));
+    assert!(recipe.contains("[\"bitbake\", \"real-example\"]"));
+    for dep in ["zlib", "libffi"] {
+        assert!(recipe.contains(&format!("BitBake build dependency: {dep}")));
+    }
+    let manifest = f
+        .get(&format!("{dir}/pixi.toml"))
+        .parse::<toml::Table>()
+        .unwrap();
+    let task = &manifest["tasks"]["build"];
+    assert_eq!(task["cmd"].as_str(), Some("'bitbake' 'real-example'"));
+    assert_eq!(
+        f.0.join(dir)
+            .join(task["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        f.0.join("build").canonicalize().unwrap()
+    );
+    assert!(!f.0.join("conanfile.py").exists());
+}
+
+#[test]
+fn nested_bitbake_ambiguity_can_be_resolved_explicitly() {
+    let f = Fixture::new();
+    for dir in ["build", "meta-layer/build"] {
+        f.put(&format!("{dir}/conf/local.conf"), "");
+        f.put(&format!("{dir}/conf/bblayers.conf"), "");
+    }
+    f.put("layer/recipe/demo.bb", "PV = \"2.0\"\n");
+    let output = f.run(&["layer/recipe"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("multiple initialized BitBake build directories")
+    );
+    assert!(!f.0.join("layer/recipe/conanfile.py").exists());
+    f.success(&[
+        "layer/recipe",
+        "--bitbake-build-dir",
+        "../../meta-layer/build",
+    ]);
+    assert!(
+        f.get("layer/recipe/conanfile.py")
+            .contains("os.path.join(self.source_folder, \"../../meta-layer/build\")")
+    );
+}
+
+#[test]
+fn nested_cide_requires_recipe_selection_when_multiple_recipes_exist() {
+    let f = Fixture::new();
+    f.put("modules/group.modules", r#"[{"dir":"a","url":"https://example.org/a.git","tool":"git","commit":"0123456789abcdef0123456789abcdef01234567"},{"dir":"b","url":"https://example.org/b.git","tool":"git","commit":"0123456789abcdef0123456789abcdef01234567"}]"#);
+    f.put(
+        "meta-layer/meta-cide/recipes/a/a.bb",
+        "PV = \"1.0\"\nMODULE = \"group/a\"\ninherit simplecmake\n",
+    );
+    f.put(
+        "meta-layer/meta-cide/recipes/b/b.bb",
+        "PV = \"2.0\"\nMODULE = \"group/b\"\ninherit simplecmake\n",
+    );
+    let output = f.run(&["meta-layer/meta-cide/recipes"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("multiple BitBake recipes"));
+    f.success(&["meta-layer/meta-cide/recipes", "--bitbake-target", "b"]);
+    let recipe = f.get("meta-layer/meta-cide/recipes/conanfile.py");
+    assert!(recipe.contains("https://example.org/b.git"));
+    assert!(!recipe.contains("https://example.org/a.git"));
+    assert!(recipe.contains("version = \"2.0\""));
+}
+
+#[test]
+fn yocto_archive_recipe_uses_checksum_and_native_cmake() {
+    let f = Fixture::new();
+    f.put("demo_1.2.bb", "inherit cmake\nSRC_URI = \"https://example.org/demo-${PV}.tar.gz\"\nSRC_URI[sha256sum] = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nEXTRA_OECMAKE = \"-DBUILD_TESTING=ON\"\nDEPEND = \"zlib\"\n");
+    f.success(&["--require", "zlib/1.3.2"]);
+    let recipe = f.get("conanfile.py");
+    assert!(recipe.contains("get(self, \"https://example.org/demo-1.2.tar.gz\", sha256="));
+    assert!(recipe.contains("toolchain.variables[\"BUILD_TESTING\"] = \"ON\""));
+    assert!(recipe.contains("self.requires(\"zlib/1.3.2\")"));
+    assert!(recipe.contains("self.cpp_info.libs = collect_libs(self)"));
+    assert!(!recipe.contains("subprocess.run([\"bitbake\""));
+}
+
+#[test]
+fn cide_unknown_build_class_fails_without_legacy_delegation() {
+    let f = Fixture::new();
+    f.put(
+        "meta-layer/meta-cide/recipes/foo/foo.bb",
+        "MODULE = \"group/foo\"\ninherit simpleautoconfigure\n",
+    );
+    let result = f.run(&["meta-layer/meta-cide/recipes/foo"]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("unsupported CIDE recipe build class")
+    );
+    assert!(
+        !f.0.join("meta-layer/meta-cide/recipes/foo/conanfile.py")
+            .exists()
+    );
+}
+
+#[test]
+fn cide_clean_pinned_checkout_version_takes_precedence_over_stale_pc_metadata() {
+    let f = Fixture::new();
+    let checkout = "modules/compress/zlib";
+    f.put(
+        &format!("{checkout}/CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\nproject(zlib VERSION 1.3.2 LANGUAGES C)\n",
+    );
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(f.0.join(checkout))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(git(&["init", "-q"]).status.success());
+    assert!(git(&["add", "CMakeLists.txt"]).status.success());
+    assert!(
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture"
+        ])
+        .status
+        .success()
+    );
+    let revision = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
+    f.put("modules/compress.modules", &format!(r#"[{{"dir":"zlib","url":"https://github.com/madler/zlib.git","tool":"git","commit":"{}"}}]"#, revision.trim()));
+    let dir = "meta-layer/meta-cide/recipes-compress/zlib";
+    f.put(&format!("{dir}/zlib.bb"), "MODULE = \"compress/zlib\"\ninherit simplecmake\nCMAKE_OPTIONS = \"-DBUILD_TESTING:BOOL=ON\"\n");
+    f.put(
+        &format!("{dir}/zlib.pc.json"),
+        r#"{"meta":{"Version":"1.3.1"},"build":{"Libs":"-lz"}}"#,
+    );
+    let result = f.success(&[dir]);
+    let recipe = f.get(&format!("{dir}/conanfile.py"));
+    assert!(recipe.contains("version = \"1.3.2\""));
+    assert!(recipe.contains("toolchain.variables[\"BUILD_TESTING\"] = \"ON\""));
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("differ from discovered recipe/source version 1.3.2")
+    );
+    assert!(!f.0.join(dir).join("build").exists());
+
+    // A previous native build fetched the pinned source even though the
+    // CIDE module is no longer checked out.
+    let build = f.0.join(dir).join("build");
+    fs::create_dir(&build).unwrap();
+    fs::rename(f.0.join(checkout), build.join("projectsetup-source")).unwrap();
+    let result = f.success(&[dir, "--force"]);
+    let recipe = f.get(&format!("{dir}/conanfile.py"));
+    assert!(recipe.contains("version = \"1.3.2\""));
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("differ from discovered recipe/source version 1.3.2")
+    );
+
+    // A modified fetched source must not silently override declared metadata.
+    f.put(
+        &format!("{dir}/build/projectsetup-source/CMakeLists.txt"),
+        "project(zlib VERSION 9.9.9 LANGUAGES C)\n",
+    );
+    f.success(&[dir, "--force"]);
+    assert!(
+        f.get(&format!("{dir}/conanfile.py"))
+            .contains("version = \"1.3.1\"")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cmake_pixi_coverage_tool_matches_the_compiler_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    f.put(
+        "CMakeLists.txt",
+        "project(demo VERSION 1.0.0 LANGUAGES C)\n",
+    );
+    f.success(&["."]);
+    let recipe = f.get("conanfile.py");
+    assert!(recipe.contains("toolchain.variables[\"GCOV_EXECUTABLE\"] = gcov"));
+    assert!(recipe.contains("toolchain.cache_variables[\"GCOV_EXECUTABLE\"] = gcov"));
+    assert!(recipe.contains("\"GCOV_EXECUTABLE\" not in toolchain.variables"));
+    assert!(recipe.contains("cmake.test()"));
+
+    // Execute the actual generated Python helper in isolation, without
+    // requiring Conan or a real GCC 16 installation for Rust tests.
+    for (name, script) in [
+        (
+            "x86_64-conda-linux-gnu-cc",
+            "#!/bin/sh\ncase \"$1\" in\n-dumpfullversion) echo 16.2.0;;\n-print-prog-name=gcov) echo gcov;;\nesac\n",
+        ),
+        (
+            "x86_64-conda-linux-gnu-gcov",
+            "#!/bin/sh\necho 'gcov (conda-forge gcc) 16.2.0'\n",
+        ),
+        ("gcov", "#!/bin/sh\necho 'gcov (host gcc) 15.2.0'\n"),
+    ] {
+        let path = format!("bin/{name}");
+        f.put(&path, script);
+        fs::set_permissions(f.0.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = r#"
+import ast
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+tree = ast.parse(Path("conanfile.py").read_text())
+helper = next(node for cls in tree.body if isinstance(cls, ast.ClassDef)
+              for node in cls.body if isinstance(node, ast.FunctionDef)
+              and node.name == "_matching_gcov")
+helper.decorator_list = []
+exec(compile(ast.Module(body=[helper], type_ignores=[]), "<recipe>", "exec"))
+bin_dir = Path("bin").absolute()
+os.environ["PATH"] = str(bin_dir)
+cc = str(bin_dir / "x86_64-conda-linux-gnu-cc")
+matching = bin_dir / "x86_64-conda-linux-gnu-gcov"
+assert _matching_gcov(cc) == str(matching)
+matching.unlink()
+assert _matching_gcov(cc) is None
+"#;
+    let result = Command::new("python3")
+        .current_dir(&f.0)
+        .args(["-c", script])
+        .output()
+        .expect("generated Python regression tests require python3");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

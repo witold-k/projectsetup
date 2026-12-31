@@ -1,4 +1,5 @@
 mod inspect;
+mod native_recipe;
 mod render;
 mod resolve;
 
@@ -15,8 +16,8 @@ const HELP: &str = "projectsetup [PROJECT] [OPTIONS]
 Generate Conan 2 and Pixi files for an existing project (default: current directory).
   --system meson|cmake|bitbake  Select when detection is ambiguous
   --recipe FILE                Read BitBake metadata (also with a native backend)
-  --bitbake-target NAME        BitBake target; repeatable
-  --bitbake-build-dir DIR      Initialized BitBake build directory, relative to PROJECT
+  --bitbake-target NAME        Select recipe (repeatable for legacy BitBake builds)
+  --bitbake-build-dir DIR      Legacy BitBake build directory, relative to PROJECT
   --name NAME                  Override discovered package name
   --version VERSION            Override discovered version
   --require [NAME=]REF         Conan host requirement, e.g. liballoc/1.0.0
@@ -137,6 +138,38 @@ fn checked_relative(root: &Path, path: &Path) -> Result<String> {
         .ok_or_else(|| "path is not UTF-8".into())
 }
 
+/// BitBake/CIDE dispatch may intentionally run in an enclosing workspace.
+/// Keep generated paths relative to their recipe directory, rather than
+/// embedding the machine's absolute checkout path. Local Conan exports still
+/// use checked_relative and must remain inside the project.
+fn relative_build_path(root: &Path, destination: &Path) -> Result<String> {
+    let common = root
+        .ancestors()
+        .find(|p| destination.starts_with(p))
+        .ok_or("BitBake build directory and project have no common ancestor")?;
+    let mut relative = PathBuf::new();
+    for _ in root
+        .strip_prefix(common)
+        .map_err(|e| e.to_string())?
+        .components()
+    {
+        relative.push("..");
+    }
+    let suffix = destination
+        .strip_prefix(common)
+        .map_err(|e| e.to_string())?;
+    if !suffix.as_os_str().is_empty() {
+        relative.push(suffix);
+    }
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    relative
+        .to_str()
+        .map(|s| s.replace('\\', "/"))
+        .ok_or_else(|| "path is not UTF-8".into())
+}
+
 fn run(mut options: Options) -> Result<()> {
     let input = options.project.take().unwrap_or_else(|| PathBuf::from("."));
     let input = input
@@ -156,23 +189,31 @@ fn run(mut options: Options) -> Result<()> {
         input
     };
     let root = if direct_recipe && options.system == Some(System::Bitbake) {
-        root.ancestors()
-            .find(|p| {
-                (p.join("meta-layer/meta-cide").is_dir() && p.join("Justfile").is_file())
-                    || !inspect::initialized_bitbake_dirs(p).is_empty()
-            })
-            .map(Path::to_owned)
-            .unwrap_or(root)
+        if inspect::cide_root(&root).is_some() {
+            root // Native CIDE packages belong beside their selected .bb file.
+        } else {
+            root.ancestors()
+                .find(|p| !inspect::initialized_bitbake_dirs(p).is_empty())
+                .map(Path::to_owned)
+                .unwrap_or(root)
+        }
     } else {
         root
     };
     if !root.is_dir() {
         return Err("PROJECT must be a directory".into());
     }
-    let system = inspect::detect(&root, options.system, !options.recipes.is_empty())?;
-    let cide = system == System::Bitbake
-        && root.join("meta-layer/meta-cide").is_dir()
-        && root.join("Justfile").is_file();
+    let mut system = inspect::detect(&root, options.system, !options.recipes.is_empty())?;
+    let cide_root = if system == System::Bitbake {
+        inspect::cide_root(&root)
+    } else {
+        None
+    };
+    let cide = cide_root.is_some();
+    let cide_top_level = cide_root == Some(root.as_path());
+    if cide_top_level && options.recipes.is_empty() && options.targets.is_empty() {
+        return Err("select a single CIDE recipe directory, --recipe FILE, or --bitbake-target NAME for native Conan conversion".into());
+    }
     let mut metadata = Metadata::default();
     if system != System::Bitbake {
         inspect::native(&root, system, &mut metadata)?;
@@ -194,7 +235,7 @@ fn run(mut options: Options) -> Result<()> {
                     .push("multiple matching BitBake recipes; specify --recipe".into());
             }
         }
-    } else if options.recipes.is_empty() && (!cide || !options.targets.is_empty()) {
+    } else if options.recipes.is_empty() && (!cide_top_level || !options.targets.is_empty()) {
         options.recipes = inspect::find_recipes(&root)?;
         if options.recipes.len() > 1 || !options.targets.is_empty() {
             if options.targets.is_empty() {
@@ -218,6 +259,35 @@ fn run(mut options: Options) -> Result<()> {
             root.join(recipe)
         };
         inspect::bitbake(&path, &mut metadata)?;
+    }
+    let native = if system == System::Bitbake && options.recipes.len() == 1 {
+        let recipe = &options.recipes[0];
+        let path = if recipe.is_absolute() {
+            recipe.clone()
+        } else {
+            root.join(recipe)
+        };
+        native_recipe::plan(&root, &path, cide_root, &mut metadata, &options)?
+    } else {
+        None
+    };
+    if let Some(plan) = &native {
+        if options.bitbake_dir.is_some() {
+            return Err("native Conan conversion does not use a BitBake build directory".into());
+        }
+        system = plan.system;
+        options.targets.clear();
+        eprintln!("BitBake recipe: generating native {system:?} Conan/Pixi build");
+    } else if cide {
+        return Err("select exactly one CIDE recipe for native Conan conversion; CIDE Justfile and Docker are not used".into());
+    } else if system == System::Bitbake && options.targets.is_empty() && options.recipes.len() == 1
+    {
+        options.targets.push(
+            metadata
+                .name
+                .clone()
+                .unwrap_or_else(|| inspect::recipe_identity(&options.recipes[0]).0),
+        );
     }
     let mut existing = if system != System::Bitbake {
         resolve::existing(&root)?
@@ -279,16 +349,36 @@ fn run(mut options: Options) -> Result<()> {
         existing.pkg_config_name = None;
     }
     let local = if system != System::Bitbake {
-        resolve::apply(&root, &mut metadata, &mut options, existing)?
+        resolve::apply(
+            &root,
+            &mut metadata,
+            &mut options,
+            existing,
+            native.as_ref().and_then(|n| n.cide_root.as_deref()),
+        )?
     } else {
         Vec::new()
     };
-    let bitbake_dir = if system == System::Bitbake && !cide {
-        let detected = inspect::initialized_bitbake_dirs(&root);
+    let bitbake_dir = if system == System::Bitbake {
+        let detected = inspect::enclosing_bitbake_dirs(&root);
         let relative = if let Some(dir) = options.bitbake_dir.as_deref() {
-            checked_relative(&root, dir)?
+            if dir.is_absolute() {
+                return Err(format!(
+                    "expected a project-relative BitBake build directory: {}",
+                    dir.display()
+                ));
+            }
+            let resolved = root
+                .join(dir)
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            relative_build_path(&root, &resolved)?
         } else if let [dir] = detected.as_slice() {
-            checked_relative(&root, dir.strip_prefix(&root).map_err(|e| e.to_string())?)?
+            // Avoid following a discovered build-directory symlink at runtime.
+            let resolved = dir
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            relative_build_path(&root, &resolved)?
         } else if detected.is_empty() {
             ".".into()
         } else {
@@ -306,12 +396,7 @@ fn run(mut options: Options) -> Result<()> {
     } else {
         ".".into()
     };
-    if system == System::Bitbake && options.targets.is_empty() && options.recipes.len() == 1 {
-        options
-            .targets
-            .push(inspect::recipe_identity(&options.recipes[0]).0);
-    }
-    if system == System::Bitbake && options.targets.is_empty() && !cide {
+    if system == System::Bitbake && options.targets.is_empty() {
         return Err("BitBake requires --bitbake-target NAME or a single --recipe FILE".into());
     }
     if options.targets.iter().any(|t| !valid_word(t)) {
@@ -319,11 +404,6 @@ fn run(mut options: Options) -> Result<()> {
     }
     if system != System::Bitbake && (options.bitbake_dir.is_some() || !options.targets.is_empty()) {
         return Err("BitBake target/build-dir options require --system bitbake".into());
-    }
-    if system == System::Bitbake && cide && options.bitbake_dir.is_some() {
-        return Err(
-            "CIDE uses its own Just workflow; --bitbake-build-dir is not applicable".into(),
-        );
     }
     if system == System::Bitbake
         && (!options.requires.is_empty() || !options.tool_requires.is_empty())
@@ -337,6 +417,9 @@ fn run(mut options: Options) -> Result<()> {
                 .contains_key(&dep.to_ascii_lowercase());
         eprintln!("dependency: {dep}{}", if mapped { " (mapped)" } else { "" });
     }
+    for tool in &metadata.pixi_build_tools {
+        eprintln!("dependency: {tool} (provided by Pixi)");
+    }
     for warning in &metadata.warnings {
         eprintln!("warning: {warning}");
     }
@@ -349,7 +432,7 @@ fn run(mut options: Options) -> Result<()> {
         &options,
         &local,
         &bitbake_dir,
-        cide,
+        native.as_ref(),
     )?;
     // Preflight every target (including broken symlinks); never follow links or
     // partially write a set merely because another target already exists.

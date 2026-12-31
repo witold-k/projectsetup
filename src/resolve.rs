@@ -513,6 +513,7 @@ pub fn apply(
     meta: &mut Metadata,
     options: &mut Options,
     existing: Recipe,
+    cide_root: Option<&Path>,
 ) -> Result<Vec<String>> {
     // Explicit overrides take priority over existing recipe declarations.
     for (name, value) in existing.host {
@@ -535,7 +536,7 @@ pub fn apply(
     meta.package_requires = existing.component_requires;
     meta.package_defines = existing.defines;
     meta.package_system_libs = existing.system_libs;
-    meta.pkg_config_name = existing.pkg_config_name;
+    meta.pkg_config_name = meta.pkg_config_name.take().or(existing.pkg_config_name);
     meta.cmake_file_name = existing.cmake_file_name;
     meta.cmake_target_name = existing.cmake_target_name;
     let mut local = Vec::new();
@@ -612,6 +613,23 @@ pub fn apply(
                 && (sibling_names.iter().any(|name| c.aliases.contains(name))
                     || meta.cmake_packages.iter().any(|name| c.matches_cmake(name)))
             {
+                candidates.push(c);
+            }
+        }
+    }
+    if let Some(owner) = cide_root {
+        for path in crate::inspect::find_recipes(&owner.join("meta-layer/meta-cide"))? {
+            let (name, _) = crate::inspect::recipe_identity(&path);
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            if parent == root
+                || !sibling_names.contains(&name.to_ascii_lowercase())
+                || !parent.join("conanfile.py").is_file()
+            {
+                continue;
+            }
+            if let Ok(Some(c)) = candidate(parent, false) {
                 candidates.push(c);
             }
         }

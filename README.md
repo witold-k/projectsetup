@@ -42,7 +42,10 @@ existing install rules.
 The generated conanfile.py uses MesonToolchain/PkgConfigDeps or
 CMakeToolchain/CMakeDeps/PkgConfigDeps, VirtualBuildEnv, native build and
 tests, and the project's install rules. In Pixi it validates the
-native compiler/profile combination. Platforms default to linux-64,
+native compiler/profile combination. Generated CMake recipes also select
+a version-matched GCC coverage tool (including target-prefixed Pixi gcov)
+when available and repair a stale CMake GCOV_EXECUTABLE cache entry.
+Platforms default to linux-64,
 matching libdir. Run the wrapper (installed separately) via:
 
     pixi run build
@@ -121,27 +124,54 @@ complex variable expansions, includes, inherited classes and arbitrary
 Python are not evaluated. RDEPENDS is runtime metadata and is not
 treated as a build dependency.
 
-For a BitBake build, the generated Conan recipe delegates to BitBake
-in an initialized build directory and does not pretend to create a
-Conan package. Use pixi run build after initializing the project
-environment (BitBake itself must be on PATH); the recipe also supports
-conan build, not conan create or export-pkg. BitBake remains responsible
-for its own dependency graph, cross compiler, sysroot and artifacts.
+For `inherit cmake` / `meson` and CIDE's `simplecmake` / `simplemeson`,
+`projectsetup` translates the literal recipe metadata to a native Conan 2
+package recipe and Pixi environment. It does **not** execute BitBake, the
+CIDE Justfile, rundocker, or CIDE's cross-compilation setup. Build with the
+host Pixi compiler and Conan dependencies, just like a native project:
 
-A CIDE checkout is recognized by meta-layer/meta-cide and Justfile:
-the generated build invokes just build (all targets) or just target NAME
-for each explicit target. Passing a recipe path also locates the owning
-CIDE root or an initialized BitBake build directory automatically.
-CIDE's external setup and crosstool-ng requirements remain unchanged.
+    cd cide/meta-layer/meta-cide/recipes-compress/zlib
+    projectsetup .
+    pb
+    pb --install
 
-To use BitBake dependency metadata while generating a *native* Conan
-package for the actual source tree, combine --recipe with Meson/CMake:
+CIDE's `MODULE = "compress/zlib"` selects the exact Git URL and commit in
+`modules/compress.modules`. A matching clean local checkout supplies native
+project version, CMake/Meson requirements, and a local Git source mirror.
+A clean pinned source from a previous native build is also inspected.
+If neither exists, the generator uses declared recipe/pkg-config metadata
+and Conan fetches the pinned commit during the build. If the CIDE `.pc.json` version
+is stale, inspect a pinned checkout or use `--version`. The source is
+acquired into the build directory (never modifying the original module),
+and Conan's source/build/package steps operate on that source. Native
+Git recipes and single, SHA256-pinned archive SRC_URI recipes are supported
+for standard Yocto cmake/meson classes as well.
+
+Literal `DEPENDS` / `DEPEND` and CIDE BD.depends calls feed the existing
+Conan dependency resolver. CMake, Meson, Ninja and pkg-config build tools
+are supplied by Pixi where applicable. Existing generated Conan recipes
+from other CIDE recipe directories can provide the dependency reference;
+build/export them separately or supply `--require` for packages whose
+Conan reference is not known. The generator does not invent versions or
+claim that CIDE's package names necessarily exist in a Conan remote.
+
+For CIDE, select one recipe (directory, .bb file, --recipe FILE, or
+--bitbake-target NAME); root/world builds and other CIDE build classes
+(e.g. simpleconfigure) are not translated yet. Literal -D options are
+supported, but arbitrary Python/shell tasks, patches, conditional includes,
+cross-toolchain rules, and custom source layouts are not executed or
+reproduced. Review the warnings and generated package recipe. Multiple
+pkg-config components and their public include directories may require
+additional Conan component metadata. For a prepared native source tree,
+combine --recipe with Meson/CMake:
 
     projectsetup /path/to/source --system meson \
       --recipe /path/to/widget_1.2.bb --require zlib/1.3.1
 
-This does not translate BitBake classes, patch tasks, SRC_URI or
-cross-toolchain configuration.
+For ordinary BitBake recipes without a supported native class, the legacy
+BitBake delegation remains available with an initialized build directory.
+This mode owns its own dependencies and does not create a Conan package.
+CIDE recipes never use that fallback.
 
 ## Build and tests
 
@@ -154,9 +184,11 @@ The Tree-sitter runtime uses 0.27.3 with the BitBake grammar pinned to an
 upstream revision using the compatible LanguageFn API.
 
 Tests cover libdir-style Meson, CMake, Yocto DEPENDS, CIDE dependency
-calls, BitBake delegation, static local variables, dry runs, automatic
+calls, native BitBake source conversion and legacy Yocto delegation, static local variables, dry runs, automatic
 local/sibling/cache resolution, existing metadata and overwrite protection.
-CI additionally checks generated Python and TOML syntax.
+The coverage-tool regression executes generated Python with simulated
+GCC tools and requires python3 on Unix. CI additionally checks generated
+Python and TOML syntax.
 
 ### Reference-project verification
 
@@ -170,7 +202,9 @@ using find_package(Alloc) and both namespaced and bare alloc-static
 link targets was built, tested, and packaged using the real liballoc
 Conan package (adjacent recipe and cache-only scenarios).
 
-The real CIDE glib.bb was parsed and its meson, pcre2, zlib and libffi
-dependencies were discovered. The generated CIDE command was checked
-with just --dry-run target glib; a full CIDE cross-build still requires
-its externally configured cross-toolchain and build scripts.
+The actual CIDE zlib.bb and its pinned Git source were converted to a
+native Conan/CMake package, built with all 18 upstream CTests passing,
+and packaged with Conan. A synthetic CIDE Meson recipe using the real
+libdir source was built, tested, and packaged with liballoc. The actual
+CIDE glib.bb dependency metadata is also recognized; its custom patches,
+non-CMake/Meson dependencies, and complete consumer components need review.

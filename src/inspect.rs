@@ -44,6 +44,27 @@ pub struct Metadata {
     pub pkg_config_name: Option<String>,
     pub cmake_file_name: Option<String>,
     pub cmake_target_name: Option<String>,
+    pub bb_classes: BTreeSet<String>,
+    pub bb_variables: BTreeMap<String, String>,
+    pub bb_sha256: Option<String>,
+    pub bb_custom_tasks: bool,
+    pub pixi_build_tools: BTreeSet<String>,
+}
+
+/// CIDE owns the build environment for every recipe in its layer, not just
+/// for calls made from the checkout root.
+pub fn cide_root(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|p| p.join("meta-layer/meta-cide").is_dir())
+}
+
+/// The nearest enclosing initialized workspace wins; retain all candidates at
+/// that level so callers can report ambiguous build directory selections.
+pub fn enclosing_bitbake_dirs(path: &Path) -> Vec<PathBuf> {
+    path.ancestors()
+        .map(initialized_bitbake_dirs)
+        .find(|dirs| !dirs.is_empty())
+        .unwrap_or_default()
 }
 
 pub fn initialized_bitbake_dirs(root: &Path) -> Vec<PathBuf> {
@@ -601,11 +622,11 @@ pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
         if !valid_word(key) || matches!(key, "DEPENDS" | "DEPEND") {
             continue;
         }
-        if !source[lhs.end_byte()..op_node.start_byte()]
-            .trim()
-            .is_empty()
-        {
-            blocked.insert(key.to_owned());
+        let modifier = source[lhs.end_byte()..op_node.start_byte()].trim();
+        if !modifier.is_empty() {
+            if !modifier.starts_with('[') {
+                blocked.insert(key.to_owned());
+            }
             continue;
         }
         let raw = source[op_node.end_byte()..node.end_byte()].trim();
@@ -632,6 +653,27 @@ pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
         variables.entry(key).or_insert(value);
     }
     variables.retain(|key, _| !blocked.contains(key));
+    let (fallback_name, fallback_version) = recipe_identity(path);
+    variables.entry("PN".into()).or_insert(fallback_name);
+    if let Some(version) = fallback_version {
+        variables.entry("PV".into()).or_insert(version);
+    }
+    for key in [
+        "MODULE",
+        "SRC_URI",
+        "SRCREV",
+        "EXTRA_OECMAKE",
+        "EXTRA_OEMESON",
+        "CMAKE_OPTIONS",
+        "MESON_OPTIONS",
+    ] {
+        if let Some(value) = variables.get(key) {
+            metadata.bb_variables.insert(
+                key.into(),
+                expand_static(value, &variables, &mut BTreeSet::new(), 0),
+            );
+        }
+    }
     let (name, version) = recipe_identity(path);
     let mut pn = Some(name);
     let mut pv = version;
@@ -646,6 +688,10 @@ pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
     let mut assignments: BTreeMap<String, DependencyAssignments> = BTreeMap::new();
     let mut cursor = root.walk();
     for node in root.named_children(&mut cursor) {
+        let task = text(node).trim_start();
+        if task.starts_with("python do_") || (task.starts_with("do_") && task.contains("()")) {
+            metadata.bb_custom_tasks = true;
+        }
         match node.kind() {
             "variable_assignment" if !node.has_error() => {
                 let Some(lhs) = node.named_child(0) else {
@@ -660,6 +706,9 @@ pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
                 let modifier = lhs_end.trim();
                 let raw = source[operator.end_byte()..node.end_byte()].trim();
                 let value = literal(raw);
+                if key == "SRC_URI" && modifier == "[sha256sum]" {
+                    metadata.bb_sha256 = value.clone();
+                }
                 match key {
                     "DEPENDS" | "DEPEND" => {
                         if !matches!(modifier, "" | ":append" | ":prepend" | ":remove") {
@@ -717,6 +766,9 @@ pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
             }
             "inherit_directive" => {
                 let classes = text(node).split_whitespace().skip(1).collect::<Vec<_>>();
+                metadata
+                    .bb_classes
+                    .extend(classes.iter().map(|class| (*class).to_owned()));
                 metadata.warnings.push(format!(
                     "{}: inherits {}; classes are not evaluated",
                     path.display(),
