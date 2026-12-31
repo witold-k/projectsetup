@@ -1,82 +1,27 @@
-# user_name        := env("USER")
-# current_location := justfile()
-current_dir      := justfile_directory()
-module_name      := file_name(current_dir)
-target_dir       := `cargo metadata --no-deps --format-version=1 | jq -r '.target_directory'`
-
-default: build
+default: check
 
 build:
     cargo build
-    cargo clippy
-    cargo test
 
-clear:
-    tmux clear-history || true
-    clear
+test:
+    cargo test --all-targets
 
-build-jvm:
-    RUSTFLAGS="-C panic=unwind" cargo jvm build --bin aifix --no-default-features
+lint:
+    cargo clippy --all-targets -- -D warnings
 
-cover-setup:
-    cargo install cargo-llvm-cov
-    rustup component add llvm-tools-preview
+fmt:
+    cargo fmt --all
 
-cover:
-	cargo llvm-cov --all-features --workspace --html
+fmt-check:
+    cargo fmt --all -- --check
 
-cover-lcov:
-	cargo llvm-cov --all-features --workspace --lcov --output-path {{target_dir}}/coverage/lcov.info
+check: fmt-check build lint test
 
-cover-text:
-	cargo llvm-cov --all-features --workspace
+release:
+    cargo build --release
 
 install:
-	cargo build --release
-	cargo clippy --release
-	cargo install .
-
-runtest *args:
-    cargo build --bin aifix --bin aifix_runtest
-    {{target_dir}}/debug/aifix_runtest {{args}}
-
-fix:
-    RUST_BACKTRACE=1 {{target_dir}}/debug/aifix -l rust -t fix_code -f {{current_dir}} -f {{current_dir}}/..
-
-fixd:
-    RUST_BACKTRACE=1 {{target_dir}}/debug/aifix -d -l rust -t fix_code -f {{current_dir}} -f {{current_dir}}/..
-
-fixws:
-    RUST_BACKTRACE=1 {{target_dir}}/debug/aifix -l rust -t fix_code -w ~/svn/_workspace -f {{current_dir}} -f {{current_dir}}/.. -f ~/svn/_workspace
-
-doc_item:
-    RUST_BACKTRACE=1 {{target_dir}}/debug/aifix -l rust -t write_item_doc -s src/aiagentloop.rs -f {{current_dir}} -f {{current_dir}}/..
-
-review:
-    RUST_BACKTRACE=1 {{target_dir}}/debug/aifix -l rust -t review_code -s src/aiagentloop.rs -f {{current_dir}} -f {{current_dir}}/..
-
-doc_module:
-    RUST_BACKTRACE=1 {{target_dir}}/debug/aifix -l rust -t write_module_doc -s src/aiagentloop.rs -f {{current_dir}} -f {{current_dir}}/..
-
-test-jvm:
-    java -cp $HOME/.local/share/cargo-jvm/rustc_codegen_jvm/runtime/build/libs/runtime-0.1.0.jar:{{target_dir}}/jvm-unknown-jvm/debug/collect_to_md.jar aifix.aifix
+    cargo install --path .
 
 clean:
-	rm Cargo.lock
-	@cargo clean -p {{module_name}}
-
-clean-all:
-	@cargo clean
-
-targetlist:
-    rustup target list
-
-rpi:
-    cargo build --target aarch64-unknown-linux-gnu
-
-# Model-backed regression tests; BUILD_DIR is the document workspace.
-rreplay build_dir document:
-    bash "{{current_dir}}/scripts/document-regression.sh" replay {{quote(build_dir)}} {{quote(document)}} "{{target_dir}}/release/aifix"
-
-rcleantest build_dir document:
-    bash "{{current_dir}}/scripts/document-regression.sh" clean {{quote(build_dir)}} {{quote(document)}} "{{target_dir}}/release/aifix"
+    cargo clean

@@ -4,3 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+tree-sitter = "0.27.3"
+tree-sitter-bitbake = { git = "https://github.com/tree-sitter-grammars/tree-sitter-bitbake.git", rev = "c5db6f3f34a237665ae5fe307055434cfb7c0e0d" }
+serde_json = "1"
+toml = "1"

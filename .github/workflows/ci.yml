@@ -1,0 +1,34 @@
+name: Rust and generated configuration
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all-targets
+      - run: cargo build --release
+      - name: Smoke-test generated configuration syntax
+        run: |
+          project="$(mktemp -d)"
+          printf "project('demo', 'c', version: '1.0.0')\n" > "$project/meson.build"
+          target/release/projectsetup "$project"
+          python3 -m py_compile "$project/conanfile.py"
+          python3 -c 'import sys,tomllib; tomllib.load(open(sys.argv[1],"rb"))' "$project/pixi.toml"
+          project="$(mktemp -d)"
+          printf "project(demo VERSION 1.0.0)\n" > "$project/CMakeLists.txt"
+          target/release/projectsetup "$project"
+          python3 -m py_compile "$project/conanfile.py"
+          python3 -c 'import sys,tomllib; tomllib.load(open(sys.argv[1],"rb"))' "$project/pixi.toml"
+          project="$(mktemp -d)"
+          printf 'DEPENDS = "zlib"\n' > "$project/demo_1.0.0.bb"
+          target/release/projectsetup "$project"
+          python3 -m py_compile "$project/conanfile.py"
+          python3 -c 'import sys,tomllib; tomllib.load(open(sys.argv[1],"rb"))' "$project/pixi.toml"
