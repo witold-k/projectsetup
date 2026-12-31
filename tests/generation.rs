@@ -456,6 +456,11 @@ fn cide_recipe_path_detects_module_source_and_native_dependencies() {
     assert!(recipe.contains("BitBake build tool provided by Pixi: meson"));
     assert!(recipe.contains("https://example.org/glib.git"));
     assert!(recipe.contains("\"submodule\", \"update\", \"--init\", \"--recursive\""));
+    assert!(recipe.contains("\"--checkout\""));
+    assert!(recipe.contains("self._verify_submodules(checkout)"));
+    assert!(recipe.contains("self._verify_submodules(target)"));
+    assert!(recipe.contains("\"submodule\", \"status\", \"--recursive\""));
+
     assert!(!recipe.contains("custom_option"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("custom BitBake do_* tasks"));
     assert!(!f.0.join("conanfile.py").exists());
@@ -905,4 +910,94 @@ assert _matching_gcov(cc) is None
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[test]
+fn cide_cmake_dependency_alias_and_static_version_variables_are_resolved() {
+    let f = Fixture::new();
+    let checkout = "modules/graphicimage/libpng";
+    f.put(
+        &format!("{checkout}/CMakeLists.txt"),
+        r#"
+cmake_minimum_required(VERSION 3.14)
+set(PNGLIB_MAJOR 1)
+set(PNGLIB_MINOR 6)
+set(PNGLIB_REVISION 60)
+set(PNGLIB_VERSION ${PNGLIB_MAJOR}.${PNGLIB_MINOR}.${PNGLIB_REVISION})
+project(libpng VERSION ${PNGLIB_VERSION} LANGUAGES C)
+find_package(ZLIB REQUIRED)
+set(PNG_LINK_LIBRARIES ZLIB::ZLIB)
+add_library(png STATIC png.c)
+target_link_libraries(png PRIVATE ${PNG_LINK_LIBRARIES})
+"#,
+    );
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(f.0.join(checkout))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let revision = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
+    f.put("modules/graphicimage.modules", &format!(r#"[{{"dir":"libpng","url":"https://example.invalid/libpng.git","tool":"git","commit":"{}"}}]"#, revision.trim()));
+    let dir = "meta-layer/meta-cide/recipes-graphicimage/libpng";
+    f.put(
+        &format!("{dir}/libpng.bb"),
+        "MODULE = \"graphicimage/libpng\"\ninherit simplecmake\nDEPENDS = \"zlib\"\nCMAKE_OPTIONS = \"-DPNG_LIBCONF_HEADER=${S}/scripts/pnglibconf.h.prebuilt -DUNSAFE=${S}/../out\"\n",
+    );
+    f.put(&format!("{dir}/libpng.pc.json"), r#"{"meta":{"Version":"1.6.45"},"vars":{"includedir":"${prefix}/include"},"build":{"Libs":"-lpng16","Cflags":"-I${includedir}"}}"#);
+    f.put(
+        "meta-layer/meta-cide/recipes-compress/zlib/zlib.bb",
+        "MODULE = \"compress/zlib\"\ninherit simplecmake\n",
+    );
+    f.put(
+        "meta-layer/meta-cide/recipes-compress/zlib/conanfile.py",
+        "class ZlibConan:\n    name = 'zlib'\n    version = '1.3.2'\n",
+    );
+    f.success(&[dir]);
+    let recipe = f.get(&format!("{dir}/conanfile.py"));
+    assert!(recipe.contains("version = \"1.6.60\""));
+    assert!(recipe.contains("self.requires(\"zlib/1.3.2\")"));
+    assert!(
+        recipe.contains("deps.set_property(\"zlib\", \"cmake_target_aliases\", [\"ZLIB::ZLIB\"])")
+    );
+    assert!(recipe.contains("self.cpp_info.includedirs = [\"include\"]"));
+    assert!(recipe.contains("toolchain.variables[\"PNG_LIBCONF_HEADER\"] = str(Path(self.source_folder) / \"scripts/pnglibconf.h.prebuilt\")"));
+    assert!(!recipe.contains("toolchain.variables[\"UNSAFE\"]"));
+}
+
+#[test]
+fn cide_meson_plain_pkg_config_metadata_preserves_consumer_name_and_include_dir() {
+    let f = Fixture::new();
+    let dir = "meta-layer/meta-cide/recipes-graphics/pixman";
+    f.put("modules/graphics.modules", r#"[{"dir":"pixman","url":"https://example.invalid/pixman.git","tool":"git","commit":"0123456789abcdef0123456789abcdef01234567"}]"#);
+    f.put(&format!("{dir}/pixman.bb"), "MODULE = \"graphics/pixman\"\ninherit simplemeson encapsulate\nDEPEND = \"libpng zlib meson\"\n");
+    f.put(&format!("{dir}/pixman-1.pc"), "prefix=${PREFIX}\nincludedir=${prefix}/include\nName: Pixman\nVersion: 0.46.1\nLibs: -L${libdir} -lpixman-1\nCflags: -I${includedir}/pixman-1 -I/host/irrelevant -I${includedir}/../escape\n");
+    f.success(&[dir, "--require", "libpng/1.6.60", "--require", "zlib/1.3.2"]);
+    let recipe = f.get(&format!("{dir}/conanfile.py"));
+    assert!(recipe.contains("version = \"0.46.1\""));
+    assert!(recipe.contains("MesonToolchain(self)"));
+    assert!(
+        recipe.contains("with self._test_environment().apply():\n                meson.test()")
+    );
+    assert!(recipe.contains("env.prepend_path(\"LD_LIBRARY_PATH\", libdirs)"));
+    assert!(recipe.contains("self.requires(\"libpng/1.6.60\")"));
+    assert!(recipe.contains("self.requires(\"zlib/1.3.2\")"));
+    assert!(recipe.contains("self.cpp_info.set_property(\"pkg_config_name\", \"pixman-1\")"));
+    assert!(recipe.contains("self.cpp_info.includedirs = [\"include/pixman-1\"]"));
+    assert!(recipe.contains("self.cpp_info.libs = [\"pixman-1\"]"));
+    assert!(!recipe.contains("/host/irrelevant"));
 }

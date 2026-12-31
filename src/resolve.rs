@@ -652,7 +652,14 @@ pub fn apply(
             .get(&key)
             .or_else(|| options.tool_requires.get(&key))
             .cloned();
-        let cmake_package = meta.cmake_packages.contains(dep);
+        // A BitBake dependency may be lowercase while the pinned CMake
+        // source spells its package/target differently (zlib vs ZLIB).
+        let cmake_name = meta
+            .cmake_packages
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(dep))
+            .cloned();
+        let cmake_package = cmake_name.is_some();
         let matches: Vec<_> = candidates
             .iter()
             .enumerate()
@@ -732,7 +739,7 @@ pub fn apply(
                     && options.requires.contains_key(&key)
                     && let Some(candidate) = candidate
                 {
-                    candidate.configure_cmake(dep, meta);
+                    candidate.configure_cmake(cmake_name.as_deref().unwrap_or(dep), meta);
                 }
             } else if found.len() > 1 {
                 meta.warnings.push(format!(
@@ -745,7 +752,9 @@ pub fn apply(
                 .filter(|(_, c)| &c.reference == reference)
                 .collect();
             if let [entry] = matched.as_slice() {
-                entry.1.configure_cmake(dep, meta);
+                entry
+                    .1
+                    .configure_cmake(cmake_name.as_deref().unwrap_or(dep), meta);
             }
         }
         let inside: Vec<_> = matches.iter().filter(|(_, c)| c.inside).collect();

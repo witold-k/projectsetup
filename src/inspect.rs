@@ -41,6 +41,7 @@ pub struct Metadata {
     pub package_requires: Vec<String>,
     pub package_defines: Vec<String>,
     pub package_system_libs: Vec<String>,
+    pub package_includedirs: BTreeSet<String>,
     pub pkg_config_name: Option<String>,
     pub cmake_file_name: Option<String>,
     pub cmake_target_name: Option<String>,
@@ -282,6 +283,44 @@ fn calls(tokens: &[Token]) -> impl Iterator<Item = (&str, &[Token])> {
         None
     })
 }
+// Resolve only simple literal set() assignments before the root project().
+// Stop at any other command: arbitrary CMake evaluation, conditional
+// assignments, cache values and includes are not version evidence.
+fn cmake_project_version(tokens: &[Token]) -> Option<String> {
+    fn expand(value: &str, values: &BTreeMap<String, String>) -> Option<String> {
+        let mut result = String::new();
+        let mut rest = value;
+        while let Some((prefix, after)) = rest.split_once("${") {
+            result.push_str(prefix);
+            let (name, tail) = after.split_once('}')?;
+            result.push_str(values.get(name)?);
+            rest = tail;
+        }
+        result.push_str(rest);
+        valid_word(&result).then_some(result)
+    }
+
+    let mut values = BTreeMap::new();
+    for (call, args) in calls(tokens) {
+        match call.to_ascii_lowercase().as_str() {
+            "cmake_minimum_required" => {}
+            "set" if args.len() == 2 && valid_word(&args[0].value) => {
+                let value = expand(&args[1].value, &values)?;
+                values.insert(args[0].value.clone(), value);
+            }
+            "project" => {
+                let version = expand(keyword(args, "VERSION", true)?, &values)?;
+                return (version
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+                .then_some(version);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn keyword<'a>(args: &'a [Token], word: &str, cmake: bool) -> Option<&'a str> {
     args.iter().enumerate().find_map(|(i, t)| {
         if t.quoted || !t.value.eq_ignore_ascii_case(word) {
@@ -345,7 +384,8 @@ pub fn native(root: &Path, system: System, metadata: &mut Metadata) -> Result<()
                     m.name = first.map(str::to_owned);
                     m.version = keyword(args, "version", cmake)
                         .filter(|s| valid_word(s))
-                        .map(str::to_owned);
+                        .map(str::to_owned)
+                        .or_else(|| cmake.then(|| cmake_project_version(&tokens)).flatten());
                     if !cmake {
                         m.license = keyword(args, "license", false).map(str::to_owned);
                         m.meson_version = keyword(args, "meson_version", false).map(str::to_owned);
@@ -372,6 +412,23 @@ pub fn native(root: &Path, system: System, metadata: &mut Metadata) -> Result<()
                         m.warnings.push(format!(
                             "dynamic find_package in {relative}; review manually"
                         ));
+                    }
+                }
+                // CMake projects can store imported link targets in a
+                // variable (libpng's PNG_LINK_LIBRARIES is one example).
+                // Only collect explicitly namespaced targets from set/list;
+                // ordinary variable values are not library evidence.
+                "set" | "list" if cmake => {
+                    for arg in args.iter().skip(1) {
+                        if arg
+                            .value
+                            .split_once("::")
+                            .is_some_and(|(namespace, target)| {
+                                valid_word(namespace) && valid_word(target)
+                            })
+                        {
+                            m.cmake_link_targets.insert(arg.value.clone());
+                        }
                     }
                 }
                 "target_link_libraries" if cmake => {

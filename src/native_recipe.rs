@@ -90,22 +90,23 @@ fn cide_source(owner: &Path, root: &Path, module: &str) -> Result<(Source, Optio
     // A previous native build may already have fetched the exact pinned
     // source even when the CIDE module was not checked out. Inspect it before
     // falling back to potentially stale .pc.json metadata.
+    let submodules = record["sm"].as_bool().unwrap_or(false);
     let inspected = [checkout.clone(), root.join("build/projectsetup-source")]
         .into_iter()
-        .find(|p| clean_pinned_checkout(p, revision));
+        .find(|p| clean_pinned_checkout(p, revision, submodules));
     let mirror = relative_build_path(root, &checkout)?;
     Ok((
         Source::Git {
             url: url.into(),
             revision: revision.to_ascii_lowercase(),
-            submodules: record["sm"].as_bool().unwrap_or(false),
+            submodules,
             local_mirror: Some(mirror),
         },
         inspected,
     ))
 }
 
-fn clean_pinned_checkout(checkout: &Path, revision: &str) -> bool {
+fn clean_pinned_checkout(checkout: &Path, revision: &str, submodules: bool) -> bool {
     checkout.join(".git").exists()
         && Command::new("git")
             .args(["rev-parse", "HEAD"])
@@ -119,10 +120,29 @@ fn clean_pinned_checkout(checkout: &Path, revision: &str) -> bool {
                         .eq_ignore_ascii_case(revision)
             })
         && Command::new("git")
-            .args(["diff", "--quiet", "--no-ext-diff", "HEAD", "--"])
+            .args([
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--ignore-submodules=none",
+                "HEAD",
+                "--",
+            ])
             .current_dir(checkout)
             .status()
             .is_ok_and(|s| s.success())
+        && (!submodules
+            || Command::new("git")
+                .args(["submodule", "status", "--recursive"])
+                .current_dir(checkout)
+                .output()
+                .ok()
+                .is_some_and(|o| {
+                    o.status.success()
+                        && String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .all(|line| line.starts_with(' '))
+                }))
 }
 
 fn yocto_source(meta: &Metadata) -> Result<Source> {
@@ -194,39 +214,107 @@ fn yocto_source(meta: &Metadata) -> Result<Source> {
     }
 }
 
+// Translate only package-relative include flags whose prefix is explicit in
+// the CIDE metadata. Never carry the BitBake sysroot into a native package.
+fn pc_includes(includedir: Option<&str>, cflags: &str, meta: &mut Metadata) {
+    fn relative_prefix(value: &str) -> Option<&str> {
+        value
+            .strip_prefix("${prefix}/")
+            .or_else(|| value.strip_prefix("${PREFIX}/"))
+    }
+    for flag in cflags
+        .split_whitespace()
+        .filter_map(|s| s.strip_prefix("-I"))
+    {
+        let path = if let Some(suffix) = flag.strip_prefix("${includedir}") {
+            let Some(base) = includedir.and_then(relative_prefix) else {
+                continue;
+            };
+            if !suffix.is_empty() && !suffix.starts_with('/') {
+                continue;
+            }
+            format!("{base}{suffix}")
+        } else if let Some(relative) = relative_prefix(flag) {
+            relative.to_owned()
+        } else {
+            continue;
+        };
+        let path = Path::new(&path);
+        if path.starts_with("include")
+            && path.components().all(
+                |c| matches!(c, Component::Normal(name) if name.to_str().is_some_and(valid_word)),
+            )
+        {
+            meta.package_includedirs
+                .insert(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
 fn pc_metadata(recipe: &Path, meta: &mut Metadata) -> Result<()> {
     let parent = recipe.parent().ok_or("recipe has no parent")?;
     let mut versions = BTreeSet::new();
-    let mut pc_count = 0;
+    let mut pc_names = BTreeSet::new();
     for entry in fs::read_dir(parent).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         let Some(file) = path.file_name().and_then(|v| v.to_str()) else {
             continue;
         };
-        let Some(pc_name) = file.strip_suffix(".pc.json") else {
+        let Some(pc_name) = file
+            .strip_suffix(".pc.json")
+            .or_else(|| file.strip_suffix(".pc"))
+        else {
             continue;
         };
-        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+        if !valid_word(pc_name) || !entry.file_type().map_err(|e| e.to_string())?.is_file() {
             continue;
         }
-        let data = match json(&path) {
-            Ok(value) => value,
-            Err(error) => {
-                meta.warnings.push(format!(
-                    "optional CIDE pkg-config metadata ignored: {error}"
-                ));
-                continue;
-            }
+        let (version, libs, includedir, cflags) = if file.ends_with(".pc.json") {
+            let data = match json(&path) {
+                Ok(value) => value,
+                Err(error) => {
+                    meta.warnings.push(format!(
+                        "optional CIDE pkg-config metadata ignored: {error}"
+                    ));
+                    continue;
+                }
+            };
+            (
+                data["meta"]["Version"].as_str().map(str::to_owned),
+                data["build"]["Libs"].as_str().map(str::to_owned),
+                data["vars"]["includedir"].as_str().map(str::to_owned),
+                data["build"]["Cflags"].as_str().map(str::to_owned),
+            )
+        } else {
+            let data = match fs::read_to_string(&path) {
+                Ok(value) => value,
+                Err(error) => {
+                    meta.warnings.push(format!(
+                        "optional CIDE pkg-config metadata ignored: {}: {error}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            let field = |key: &str, sep: char| {
+                data.lines()
+                    .filter_map(|line| line.split_once(sep))
+                    .find(|(name, _)| name.trim() == key)
+                    .map(|(_, value)| value.trim().to_owned())
+            };
+            (
+                field("Version", ':'),
+                field("Libs", ':'),
+                field("includedir", '='),
+                field("Cflags", ':'),
+            )
         };
-        pc_count += 1;
-        if let Some(version) = data["meta"]["Version"].as_str().filter(|v| valid_word(v)) {
-            versions.insert(version.to_owned());
+        pc_names.insert(pc_name.to_owned());
+        if let Some(version) = version.filter(|v| valid_word(v)) {
+            versions.insert(version);
         }
-        if meta.name.as_deref() == Some(pc_name) {
-            meta.pkg_config_name = Some(pc_name.into());
-        }
-        if let Some(libs) = data["build"]["Libs"].as_str() {
+        if let Some(libs) = libs {
             meta.libraries.extend(
                 libs.split_whitespace()
                     .filter_map(|s| s.strip_prefix("-l"))
@@ -234,6 +322,14 @@ fn pc_metadata(recipe: &Path, meta: &mut Metadata) -> Result<()> {
                     .map(str::to_owned),
             );
         }
+        if let Some(cflags) = cflags {
+            pc_includes(includedir.as_deref(), &cflags, meta);
+        }
+    }
+    if let Some(name) = meta.name.as_ref().filter(|name| pc_names.contains(*name)) {
+        meta.pkg_config_name = Some(name.clone());
+    } else if pc_names.len() == 1 {
+        meta.pkg_config_name = pc_names.iter().next().cloned();
     }
     if let Some(version) = &meta.version {
         if versions.iter().any(|pc| pc != version) {
@@ -243,7 +339,7 @@ fn pc_metadata(recipe: &Path, meta: &mut Metadata) -> Result<()> {
         meta.version = Some(version.clone());
         meta.warnings.push(format!("using CIDE pkg-config metadata version {version}; verify against the pinned source or pass --version"));
     }
-    if pc_count > 1 {
+    if pc_names.len() > 1 {
         meta.warnings.push("multiple CIDE pkg-config files: review Conan components, include directories and dependency links before publishing the package".into());
     }
     Ok(())
@@ -340,7 +436,11 @@ pub fn plan(
                     });
                 if let Some((name, value)) = pair
                     && valid_word(name)
-                    && !value.contains(['$', '"', '\'', '\\'])
+                    && (!value.contains(['$', '"', '\'', '\\'])
+                        || value == "${S}"
+                        || value.strip_prefix("${S}/").is_some_and(|path| {
+                            !path.is_empty() && path.split('/').all(valid_word)
+                        }))
                 {
                     native_options.insert(name.into(), value.into());
                 } else {

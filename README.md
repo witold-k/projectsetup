@@ -25,7 +25,8 @@ options, exported source files, dependency components and library names.
 ### Native Meson and CMake
 
 The generator reads literal project name, version and dependency calls,
-including literal Meson subdir and CMake add_subdirectory/include paths.
+including straightforward pre-project CMake version variables, literal
+Meson subdir and CMake add_subdirectory/include paths.
 It extracts explicit installed library names where possible, and
 recovers literal public definitions from installed pkg-config metadata.
 A uniquely name-matched BitBake recipe is automatically read for
@@ -140,10 +141,17 @@ CIDE's `MODULE = "compress/zlib"` selects the exact Git URL and commit in
 project version, CMake/Meson requirements, and a local Git source mirror.
 A clean pinned source from a previous native build is also inspected.
 If neither exists, the generator uses declared recipe/pkg-config metadata
-and Conan fetches the pinned commit during the build. If the CIDE `.pc.json` version
-is stale, inspect a pinned checkout or use `--version`. The source is
-acquired into the build directory (never modifying the original module),
-and Conan's source/build/package steps operate on that source. Native
+and Conan fetches the pinned commit during the build. Both CIDE `.pc` and
+`.pc.json` files can supply pkg-config names and package-relative include
+directories. If the pkg-config version is stale, inspect a pinned checkout
+or use `--version`. The source is
+acquired into the build directory (never modifying the original module).
+CIDE `sm: true` and Yocto `gitsm://` fetch recursive submodules at the
+commits recorded by the pinned superproject, not at their branch heads.
+The source and submodule revisions are checked on reuse, and Conan's
+source/build/package steps operate on that source. Regenerate the recipe
+with `projectsetup . --force` when a module pin changes, and use a clean
+build directory for the new source revision. Native
 Git recipes and single, SHA256-pinned archive SRC_URI recipes are supported
 for standard Yocto cmake/meson classes as well.
 
@@ -152,13 +160,16 @@ Conan dependency resolver. CMake, Meson, Ninja and pkg-config build tools
 are supplied by Pixi where applicable. Existing generated Conan recipes
 from other CIDE recipe directories can provide the dependency reference;
 build/export them separately or supply `--require` for packages whose
-Conan reference is not known. The generator does not invent versions or
+Conan reference is not known. Native Linux recipe tests run with the Conan
+host dependency library paths, including transitive dependencies. The
+generator does not invent versions or
 claim that CIDE's package names necessarily exist in a Conan remote.
 
 For CIDE, select one recipe (directory, .bb file, --recipe FILE, or
 --bitbake-target NAME); root/world builds and other CIDE build classes
 (e.g. simpleconfigure) are not translated yet. Literal -D options are
-supported, but arbitrary Python/shell tasks, patches, conditional includes,
+supported, including simple source-relative `${S}/path` values, but arbitrary
+Python/shell tasks, patches, conditional includes,
 cross-toolchain rules, and custom source layouts are not executed or
 reproduced. Review the warnings and generated package recipe. Multiple
 pkg-config components and their public include directories may require
