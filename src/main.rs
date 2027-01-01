@@ -1,7 +1,10 @@
 mod inspect;
 mod native_recipe;
+mod recursive;
 mod render;
 mod resolve;
+mod split;
+mod validate;
 
 use inspect::{Metadata, System};
 use std::collections::BTreeMap;
@@ -14,7 +17,12 @@ type Result<T> = std::result::Result<T, String>;
 
 const HELP: &str = "projectsetup [PROJECT] [OPTIONS]
 Generate Conan 2 and Pixi files for an existing project (default: current directory).
-  --system meson|cmake|bitbake  Select when detection is ambiguous
+  --system meson|cmake|autotools|make|bitbake  Select a build system
+  -r, --recursive              Generate a native Conan workspace from all nested .bb recipes
+  --split DIR                  Generate a new standalone native CIDE subset at DIR
+  --component NAME[/VERSION]   Select a component for --split (repeatable; includes dependencies)
+  --validate                   Validate generated recipes through build-wrapper (Rust scheduler)
+  --allow-partial              Permit the aggregate build to omit explicitly blocked recipes
   --recipe FILE                Read BitBake metadata (also with a native backend)
   --bitbake-target NAME        Select recipe (repeatable for legacy BitBake builds)
   --bitbake-build-dir DIR      Legacy BitBake build directory, relative to PROJECT
@@ -30,7 +38,7 @@ Generate Conan 2 and Pixi files for an existing project (default: current direct
   -h, --help                   Show this help
 ";
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Options {
     project: Option<PathBuf>,
     system: Option<System>,
@@ -44,6 +52,10 @@ struct Options {
     local_recipes: Vec<PathBuf>,
     libraries: Vec<String>,
     exports: Vec<String>,
+    recursive: bool,
+    split: Option<PathBuf>,
+    components: Vec<String>,
+    allow_partial: bool,
     dry_run: bool,
     force: bool,
 }
@@ -84,6 +96,18 @@ fn valid_word(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
 }
 
+/// Conan 2 requires lower-case package references, including versions.
+/// The upstream source revision and build metadata retain their exact values.
+fn conan_version(version: String, meta: &mut Metadata) -> String {
+    let normalized = version.to_ascii_lowercase();
+    if normalized != version {
+        meta.warnings.push(format!(
+            "Conan requires lower-case versions; using {normalized} for upstream version {version}."
+        ));
+    }
+    normalized
+}
+
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
     let mut options = Options::default();
     let mut args = args.into_iter();
@@ -102,6 +126,15 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
             "--local-recipe" => options.local_recipes.push(next()?.into()),
             "--library" => options.libraries.push(next()?),
             "--export" => options.exports.push(next()?),
+            "-r" | "--recursive" => options.recursive = true,
+            "--split" => {
+                if options.split.is_some() {
+                    return Err("--split may only be specified once".into());
+                }
+                options.split = Some(next()?.into());
+            }
+            "--component" => options.components.push(next()?),
+            "--allow-partial" => options.allow_partial = true,
             "--dry-run" => options.dry_run = true,
             "--force" => options.force = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option: {arg}")),
@@ -175,6 +208,24 @@ fn run(mut options: Options) -> Result<()> {
     let input = input
         .canonicalize()
         .map_err(|e| format!("{}: {e}", input.display()))?;
+    if options.split.is_some() {
+        if options.components.is_empty() {
+            return Err("--split requires at least one --component NAME[/VERSION]".into());
+        }
+        if options.allow_partial || options.force {
+            return Err("--split requires a new destination and a complete dependency closure; --force and --allow-partial are not supported".into());
+        }
+        return recursive::run(&input, &options);
+    }
+    if !options.components.is_empty() {
+        return Err("--component requires --split DIR".into());
+    }
+    if options.recursive {
+        return recursive::run(&input, &options);
+    }
+    if options.allow_partial {
+        return Err("--allow-partial requires --recursive".into());
+    }
     let direct_recipe = input.is_file();
     let root = if direct_recipe {
         if input.extension().is_none_or(|ext| ext != "bb") {
@@ -212,7 +263,7 @@ fn run(mut options: Options) -> Result<()> {
     let cide = cide_root.is_some();
     let cide_top_level = cide_root == Some(root.as_path());
     if cide_top_level && options.recipes.is_empty() && options.targets.is_empty() {
-        return Err("select a single CIDE recipe directory, --recipe FILE, or --bitbake-target NAME for native Conan conversion".into());
+        return Err("select a single CIDE recipe directory, --recipe FILE, or --bitbake-target NAME for native Conan conversion, or use --recursive".into());
     }
     let mut metadata = Metadata::default();
     if system != System::Bitbake {
@@ -240,7 +291,7 @@ fn run(mut options: Options) -> Result<()> {
         if options.recipes.len() > 1 || !options.targets.is_empty() {
             if options.targets.is_empty() {
                 return Err(
-                    "multiple BitBake recipes: choose --recipe FILE or --bitbake-target NAME"
+                    "multiple BitBake recipes: choose --recipe FILE, --bitbake-target NAME or --recursive"
                         .into(),
                 );
             }
@@ -330,6 +381,7 @@ fn run(mut options: Options) -> Result<()> {
             );
             "0.1.0".into()
         });
+    let version = conan_version(version, &mut metadata);
     if !valid_word(&name) || !valid_word(&version) {
         return Err(format!(
             "invalid package name/version {name}/{version}; use --name and --version"
@@ -481,7 +533,18 @@ fn run(mut options: Options) -> Result<()> {
 }
 
 fn main() {
-    match parse(env::args().skip(1)).and_then(|options| match options {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--validate") {
+        match validate::run(args) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("projectsetup: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
+    match parse(args).and_then(|options| match options {
         Some(options) => run(options),
         None => {
             print!("{HELP}");

@@ -8,6 +8,8 @@ pub enum System {
     Meson,
     Cmake,
     Bitbake,
+    Autotools,
+    Make,
 }
 impl System {
     pub fn parse(name: &str) -> Result<Self> {
@@ -15,6 +17,8 @@ impl System {
             "meson" => Ok(Self::Meson),
             "cmake" => Ok(Self::Cmake),
             "bitbake" => Ok(Self::Bitbake),
+            "autotools" | "autoconf" | "configure" => Ok(Self::Autotools),
+            "make" => Ok(Self::Make),
             _ => Err(format!("unknown build system: {name}")),
         }
     }
@@ -43,6 +47,7 @@ pub struct Metadata {
     pub package_system_libs: Vec<String>,
     pub package_includedirs: BTreeSet<String>,
     pub pkg_config_name: Option<String>,
+    pub pkg_config_aliases: BTreeSet<String>,
     pub cmake_file_name: Option<String>,
     pub cmake_target_name: Option<String>,
     pub bb_classes: BTreeSet<String>,
@@ -81,11 +86,33 @@ pub fn initialized_bitbake_dirs(root: &Path) -> Vec<PathBuf> {
 pub fn detect(root: &Path, selected: Option<System>, recipe: bool) -> Result<System> {
     let meson = root.join("meson.build").is_file();
     let cmake = root.join("CMakeLists.txt").is_file();
+    let autotools = ["configure", "configure.ac", "configure.in"]
+        .iter()
+        .any(|f| root.join(f).is_file());
+    let make = ["GNUmakefile", "makefile", "Makefile"]
+        .iter()
+        .any(|f| root.join(f).is_file());
     if let Some(system) = selected {
-        if (system == System::Meson && !meson) || (system == System::Cmake && !cmake) {
+        if (system == System::Meson && !meson)
+            || (system == System::Cmake && !cmake)
+            || (system == System::Autotools && !autotools)
+            || (system == System::Make && !make)
+        {
             return Err("selected native build file does not exist".into());
         }
         return Ok(system);
+    }
+    if !meson && !cmake && !recipe && autotools {
+        return Ok(System::Autotools);
+    }
+    if !meson
+        && !cmake
+        && !recipe
+        && make
+        && !root.join("meta-layer/meta-cide").is_dir()
+        && !root.join("conf/bblayers.conf").is_file()
+    {
+        return Ok(System::Make);
     }
     let bitbake = !meson
         && !cmake
@@ -113,7 +140,7 @@ pub fn detect(root: &Path, selected: Option<System>, recipe: bool) -> Result<Sys
             }
             Err("both Meson and CMake are present; specify --system".into())
         }
-        _ => Err("no Meson, CMake or BitBake project detected".into()),
+        _ => Err("no Meson, CMake, Autotools, Make or BitBake project detected".into()),
     }
 }
 
@@ -340,6 +367,9 @@ fn keyword<'a>(args: &'a [Token], word: &str, cmake: bool) -> Option<&'a str> {
 }
 
 pub fn native(root: &Path, system: System, metadata: &mut Metadata) -> Result<()> {
+    if matches!(system, System::Autotools | System::Make) {
+        return make_metadata(root, system, metadata);
+    }
     fn visit(
         root: &Path,
         path: &Path,
@@ -644,6 +674,75 @@ pub fn native(root: &Path, system: System, metadata: &mut Metadata) -> Result<()
     Ok(())
 }
 
+// A small literal reader, not an M4/Make evaluator. Copy only real source
+// entries and never traverse generated output directories or directory links.
+fn make_metadata(root: &Path, system: System, meta: &mut Metadata) -> Result<()> {
+    if system == System::Autotools {
+        for name in ["configure.ac", "configure.in"] {
+            if let Ok(source) = fs::read_to_string(root.join(name)) {
+                if let Some(args) = source
+                    .lines()
+                    .map(str::trim)
+                    .find_map(|line| line.strip_prefix("AC_INIT("))
+                    && let Some((name, version)) = args.split_once(',')
+                {
+                    let literal =
+                        |value: &str| value.trim().trim_matches(['[', ']', '"', '\'']).to_owned();
+                    let name = literal(name);
+                    let version = literal(version.split([',', ')']).next().unwrap_or(""));
+                    if valid_word(&name) {
+                        meta.name = Some(name);
+                    }
+                    if valid_word(&version) {
+                        meta.version = Some(version);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    for file in ["GNUmakefile", "makefile", "Makefile", "configure"] {
+        if let Ok(source) = fs::read_to_string(root.join(file)) {
+            for line in source.lines() {
+                if let Some((key, value)) = line.split_once('=') {
+                    let value = value.trim().trim_matches(['"', '\'']);
+                    if matches!(
+                        key.trim().trim_end_matches([':', '?']),
+                        "VERSION" | "PACKAGE_VERSION"
+                    ) && valid_word(value)
+                    {
+                        meta.version.get_or_insert_with(|| value.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if ignored_dir(&name)
+            || matches!(
+                name.as_str(),
+                "conanfile.py"
+                    | "conanfile.txt"
+                    | "pixi.toml"
+                    | "pixi.lock"
+                    | "build-wrapper.toml"
+                    | "projectsetup-graph.json"
+            )
+        {
+            continue;
+        }
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_file() {
+            meta.source_patterns.insert(name);
+        } else if kind.is_dir() {
+            meta.source_patterns.insert(format!("{name}/*"));
+        }
+    }
+    Ok(())
+}
+
 pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
     let source = read(path)?;
     let source = format!("{source}\n");
@@ -717,12 +816,35 @@ pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
     }
     for key in [
         "MODULE",
+        "S",
         "SRC_URI",
         "SRCREV",
         "EXTRA_OECMAKE",
         "EXTRA_OEMESON",
         "CMAKE_OPTIONS",
+        "CMAKE_C_FLAGS",
+        "CMAKE_CXX_FLAGS",
         "MESON_OPTIONS",
+        "EXTRA_OECONF",
+        "EXTRA_OEMAKE",
+        "CONFIGURE_OPTIONS",
+        "CONFIGURE_COMMAND",
+        "CONFIGURE_COPY_SRC",
+        "CONFIGURE_CONFIGURE_DIR",
+        "CONFIGURE_BUILD_DIR",
+        "CONFIGURE_MAKE_OPTIONS",
+        "MAKE_MAKE_OPTIONS",
+        "MAKE_SRC_DIR",
+        "CONFIGURE_CFLAGS",
+        "CONFIGURE_CXXFLAGS",
+        "CONFIGURE_CPPFLAGS",
+        "CONFIGURE_LDFLAGS",
+        "CONFIGURE_LIBS",
+        "MAKE_CFLAGS",
+        "MAKE_CXXFLAGS",
+        "MAKE_LDFLAGS",
+        "DEPEND_LIST",
+        "SKIP_BUILD",
     ] {
         if let Some(value) = variables.get(key) {
             metadata.bb_variables.insert(
@@ -849,23 +971,49 @@ pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
         source: &str,
         deps: &mut BTreeSet<String>,
         warnings: &mut Vec<String>,
+        variables: &BTreeMap<String, String>,
     ) {
         if node.kind() == "call" && !node.has_error() {
             let function = node
                 .child_by_field_name("function")
                 .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-            if matches!(function, Some("BD.depends" | "BBDepend.depends")) {
+            if matches!(
+                function,
+                Some(
+                    "BD.depends"
+                        | "BBDepend.depends"
+                        | "BD.native_depends"
+                        | "BBDepend.native_depends"
+                )
+            ) {
                 if let Some(args) = node.child_by_field_name("arguments")
                     && let Some(arg) = args.named_child(1)
                     && let Ok(raw) = arg.utf8_text(source.as_bytes())
-                    && let Some(value) = literal(raw)
+                    && let Some(value) = literal(raw).or_else(|| {
+                        let raw = raw.trim();
+                        let inner = raw
+                            .strip_prefix("d.get(")
+                            .or_else(|| raw.strip_prefix("d.getVar("))?
+                            .strip_suffix(')')?;
+                        let key = literal(inner.trim())?;
+                        variables.get(&key).cloned()
+                    })
                 {
-                    deps.extend(
-                        value
-                            .split_whitespace()
-                            .filter(|w| valid_word(w))
-                            .map(str::to_owned),
+                    let value = expand_static(&value, variables, &mut BTreeSet::new(), 0);
+                    if value.contains('$') {
+                        warnings.push("dynamic CIDE dependency entries omitted".into());
+                    }
+                    let native = matches!(
+                        function,
+                        Some("BD.native_depends" | "BBDepend.native_depends")
                     );
+                    deps.extend(dependency_words(&value).into_iter().map(|name| {
+                        if native && !name.ends_with("-native") {
+                            format!("{name}-native")
+                        } else {
+                            name
+                        }
+                    }));
                 } else {
                     warnings.push("dynamic CIDE BBDepend.depends call not evaluated".into());
                 }
@@ -873,7 +1021,7 @@ pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
         }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            cide_calls(child, source, deps, warnings);
+            cide_calls(child, source, deps, warnings, variables);
         }
     }
     let mut depends = BTreeSet::new();
@@ -883,7 +1031,13 @@ pub fn bitbake(path: &Path, metadata: &mut Metadata) -> Result<()> {
         words.retain(|word| !state.remove.contains(word));
         depends.extend(words);
     }
-    cide_calls(root, &source, &mut depends, &mut metadata.warnings);
+    cide_calls(
+        root,
+        &source,
+        &mut depends,
+        &mut metadata.warnings,
+        &variables,
+    );
     metadata.dependencies.extend(depends);
     if metadata.name.is_none() {
         metadata.name = pn;
